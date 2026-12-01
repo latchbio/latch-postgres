@@ -434,14 +434,14 @@ class TracedAsyncConnectionPool(AsyncConnectionPool):
     @override
     async def open(self, wait: bool = False, timeout: float = 30) -> None:
         with tracer.start_as_current_span(
-            "open db pool", attributes=conninfo_attributes(self.conninfo)
+            "open db pool", attributes=conninfo_attributes(cast(str, self.conninfo))
         ):
             return await super().open(wait, timeout)
 
     @override
     async def close(self, timeout: float = 5) -> None:
         with tracer.start_as_current_span(
-            "close db pool", attributes=conninfo_attributes(self.conninfo)
+            "close db pool", attributes=conninfo_attributes(cast(str, self.conninfo))
         ):
             return await super().close(timeout)
 
@@ -669,13 +669,14 @@ def get_pool(
     isolation_level: IsolationLevel = IsolationLevel.SERIALIZABLE,
     configure: Callable[[AsyncConnection[object]], Awaitable[None]] | None = None,
     reset: Callable[[AsyncConnection[object]], Awaitable[None]] | None = None,
+    iam_auth: bool = False,
 ) -> TracedAsyncConnectionPool:
     conn_str = make_conninfo(
         host=config.host,
         port=config.port,
         dbname=config.dbname,
         user=config.user,
-        password=config.password,
+        password=None if iam_auth else config.password,
         application_name=application_name,
     )
 
@@ -698,4 +699,24 @@ def get_pool(
         configure=configure_impl,
         reset=reset_impl,
         connection_class=LatchAsyncConnection,
+        kwargs=iam_auth_kwargs(config) if iam_auth else {},
     )
+
+
+def iam_auth_kwargs(
+    config: PostgresConnectionConfig,
+) -> Callable[[], Awaitable[dict[str, Any]]]:
+    import boto3  # noqa: PLC0415
+
+    rds = boto3.client("rds")
+
+    async def kwargs() -> dict[str, Any]:
+        token = await asyncio.to_thread(
+            rds.generate_db_auth_token,
+            DBHostname=config.host,
+            Port=int(config.port),
+            DBUsername=config.user,
+        )
+        return {"password": token, "sslmode": "require"}
+
+    return kwargs
