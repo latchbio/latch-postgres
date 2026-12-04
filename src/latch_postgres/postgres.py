@@ -1,10 +1,12 @@
 import asyncio
 import functools
+import os
 import random
 from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import timedelta
+from pathlib import Path
 from textwrap import dedent
 from typing import Any, Concatenate, ParamSpec, Self, TypeVar, cast, overload, override
 
@@ -56,6 +58,8 @@ ST = TypeVar("ST")
 T = TypeVar("T")
 
 tracer = get_tracer(__name__)
+
+rds_ca_bundle = Path(__file__).parent / "rds" / "global-bundle.pem"
 
 
 # todo(maximsmol): switch all the tracing attributes to otel spec
@@ -670,7 +674,16 @@ def get_pool(
     configure: Callable[[AsyncConnection[object]], Awaitable[None]] | None = None,
     reset: Callable[[AsyncConnection[object]], Awaitable[None]] | None = None,
     iam_auth: bool = False,
+    sslmode: str | None = None,
+    sslrootcert: str | None = None,
 ) -> TracedAsyncConnectionPool:
+    if sslmode is None:
+        sslmode = os.environ.get("PGSSLMODE", "verify-full")
+    if sslrootcert is None:
+        sslrootcert = os.environ.get("PGSSLROOTCERT")
+    if sslrootcert is None and sslmode in {"verify-ca", "verify-full"}:
+        sslrootcert = str(rds_ca_bundle)
+
     conn_str = make_conninfo(
         host=config.host,
         port=config.port,
@@ -678,6 +691,8 @@ def get_pool(
         user=config.user,
         password=None if iam_auth else config.password,
         application_name=application_name,
+        sslmode=sslmode,
+        sslrootcert=sslrootcert,
     )
 
     async def configure_impl(x: AsyncConnection[object]) -> None:
@@ -717,6 +732,6 @@ def iam_auth_kwargs(
             Port=int(config.port),
             DBUsername=config.user,
         )
-        return {"password": token, "sslmode": "require"}
+        return {"password": token}
 
     return kwargs
