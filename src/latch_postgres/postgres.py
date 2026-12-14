@@ -1,10 +1,12 @@
 import asyncio
 import functools
+import os
 import random
 from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import timedelta
+from pathlib import Path
 from textwrap import dedent
 from typing import Any, Concatenate, ParamSpec, Self, TypeVar, cast, overload, override
 
@@ -47,7 +49,7 @@ from psycopg.errors import Error as PGError
 from psycopg.rows import AsyncRowFactory, Row, TupleRow, dict_row, kwargs_row
 from psycopg.types.composite import CompositeInfo, register_composite
 from psycopg.types.enum import EnumInfo, register_enum
-from psycopg_pool import AsyncConnectionPool
+from psycopg_pool import AsyncConnectionPool, PoolTimeout
 
 from latch_postgres.retries import CABackoff
 
@@ -56,6 +58,10 @@ ST = TypeVar("ST")
 T = TypeVar("T")
 
 tracer = get_tracer(__name__)
+
+ca_bundle = Path(__file__).parent / "ca-bundle.pem"
+
+loopback_hosts = {"localhost", "127.0.0.1", "::1"}
 
 
 # todo(maximsmol): switch all the tracing attributes to otel spec
@@ -428,7 +434,28 @@ class TracedAsyncConnectionPool(AsyncConnectionPool):
         with tracer.start_as_current_span(
             "postgres.connect", kind=SpanKind.CLIENT, attributes=self._trace_attributes
         ):
-            return await super().getconn(timeout)
+            try:
+                return await super().getconn(timeout)
+            except PoolTimeout as e:
+                raise self.with_connect_error(e) from None
+
+    @override
+    async def _connect(self, timeout: float | None = None) -> AsyncConnection[TupleRow]:
+        try:
+            conn = await super()._connect(timeout)
+        except Exception as e:
+            self.last_connect_error = e
+            raise
+        self.last_connect_error = None
+        return conn
+
+    def with_connect_error(self, e: PoolTimeout) -> PoolTimeout:
+        err = getattr(self, "last_connect_error", None)
+        if err is None:
+            return e
+        res = PoolTimeout(f"{e}: last connection attempt failed: {err}")
+        res.__cause__ = err
+        return res
 
     # todo(maximsmol): somehow track progress per-connection
     @override
@@ -436,7 +463,10 @@ class TracedAsyncConnectionPool(AsyncConnectionPool):
         with tracer.start_as_current_span(
             "open db pool", attributes=conninfo_attributes(cast(str, self.conninfo))
         ):
-            return await super().open(wait, timeout)
+            try:
+                return await super().open(wait, timeout)
+            except PoolTimeout as e:
+                raise self.with_connect_error(e) from None
 
     @override
     async def close(self, timeout: float = 5) -> None:
@@ -670,7 +700,19 @@ def get_pool(
     configure: Callable[[AsyncConnection[object]], Awaitable[None]] | None = None,
     reset: Callable[[AsyncConnection[object]], Awaitable[None]] | None = None,
     iam_auth: bool = False,
+    sslmode: str | None = None,
+    sslrootcert: str | None = None,
 ) -> TracedAsyncConnectionPool:
+    if sslmode is None:
+        sslmode = os.environ.get("PGSSLMODE")
+    if sslmode is None:
+        local = config.host in loopback_hosts or config.host.startswith("/")
+        sslmode = "prefer" if local else "verify-full"
+    if sslrootcert is None:
+        sslrootcert = os.environ.get("PGSSLROOTCERT")
+    if sslrootcert is None and sslmode in {"verify-ca", "verify-full"}:
+        sslrootcert = str(ca_bundle)
+
     conn_str = make_conninfo(
         host=config.host,
         port=config.port,
@@ -678,6 +720,8 @@ def get_pool(
         user=config.user,
         password=None if iam_auth else config.password,
         application_name=application_name,
+        sslmode=sslmode,
+        sslrootcert=sslrootcert,
     )
 
     async def configure_impl(x: AsyncConnection[object]) -> None:
@@ -717,6 +761,6 @@ def iam_auth_kwargs(
             Port=int(config.port),
             DBUsername=config.user,
         )
-        return {"password": token, "sslmode": "require"}
+        return {"password": token}
 
     return kwargs

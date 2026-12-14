@@ -1,6 +1,6 @@
 [project]
 name = "latch-postgres"
-version = "0.3.0"
+version = "0.4.0rc1"
 description = "Postges wrapper for latch python backend services"
 authors = [{ name = "maximsmol", email = "max@latch.bio" }]
 license = { text = "CC0-1.0" }
