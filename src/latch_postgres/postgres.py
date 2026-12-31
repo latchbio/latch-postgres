@@ -1,6 +1,7 @@
 import asyncio
 import functools
 import random
+import select
 from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -660,6 +661,19 @@ async def reset_conn(
         await x.set_isolation_level(isolation_level)
 
 
+async def check_idle_connection(conn: AsyncConnection[object]) -> None:
+    """Check for a pending disconnect on an idle socket without a round trip."""
+    poll = select.poll()
+    poll.register(conn, select.POLLIN)
+    if not poll.poll(0):
+        return
+
+    conn.pgconn.consume_input()
+    if poll.poll(0):
+        await conn.close()
+        raise OperationalError("unexpected input on idle PostgreSQL connection")
+
+
 # fixme(maximsmol): use autocommit transactions
 def get_pool(
     config: PostgresConnectionConfig,
@@ -669,6 +683,7 @@ def get_pool(
     isolation_level: IsolationLevel = IsolationLevel.SERIALIZABLE,
     configure: Callable[[AsyncConnection[object]], Awaitable[None]] | None = None,
     reset: Callable[[AsyncConnection[object]], Awaitable[None]] | None = None,
+    check: Callable[[AsyncConnection[object]], Awaitable[None]] | None = None,
     iam_auth: bool = False,
 ) -> TracedAsyncConnectionPool:
     conn_str = make_conninfo(
@@ -698,6 +713,7 @@ def get_pool(
         open=False,
         configure=configure_impl,
         reset=reset_impl,
+        check=check,
         connection_class=LatchAsyncConnection,
         kwargs=iam_auth_kwargs(config) if iam_auth else {},
     )
